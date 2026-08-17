@@ -132,6 +132,37 @@ def test_complete_happy_path(worker_env):
         conn.close()
 
 
+def test_complete_schema_allows_free_form_metadata():
+    from tools.kanban_tools import KANBAN_COMPLETE_SCHEMA
+
+    metadata_schema = KANBAN_COMPLETE_SCHEMA["parameters"]["properties"]["metadata"]
+    assert metadata_schema["type"] == "object"
+    assert metadata_schema["additionalProperties"] is True
+    assert {
+        "changed_files", "verification", "dependencies", "blocked_reason",
+        "residual_risk", "tests_run", "findings", "decisions",
+    } <= set(metadata_schema["properties"])
+
+
+def test_complete_normalizes_empty_blocked_reason(worker_env):
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    out = kt._handle_complete({
+        "summary": "done without a blocker",
+        "metadata": {"blocked_reason": "", "changed_files": []},
+    })
+    assert json.loads(out)["ok"] is True
+
+    conn = kb.connect()
+    try:
+        run = kb.latest_run(conn, worker_env)
+        assert run.metadata["blocked_reason"] is None
+        assert run.metadata["changed_files"] == []
+    finally:
+        conn.close()
+
+
 def test_complete_retry_with_empty_created_cards_succeeds(worker_env):
     """After a phantom rejection, retrying kanban_complete with
     created_cards=[] (the documented escape hatch) must complete the
@@ -211,6 +242,67 @@ def test_complete_goal_mode_rejected_by_judge(monkeypatch, tmp_path):
     try:
         task = kb.get_task(conn2, goal_task_id)
         assert task.status == "running"  # Should still be running, not done
+    finally:
+        conn2.close()
+
+
+def test_complete_goal_mode_judge_sees_and_persists_structured_metadata(
+    monkeypatch, tmp_path
+):
+    """The five-value judge sees structured evidence before completion."""
+    from pathlib import Path as _Path
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_PROFILE", "test-worker")
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        goal_task_id = kb.create_task(
+            conn, title="goal-mode-evidence", assignee="test-worker",
+            body="Require changed_files and verification metadata.",
+            goal_mode=True,
+        )
+        kb.claim_task(conn, goal_task_id)
+    finally:
+        conn.close()
+    monkeypatch.setenv("HERMES_KANBAN_TASK", goal_task_id)
+
+    captured = {}
+
+    def mock_judge_goal(goal, last_response, *, timeout=30.0, subgoals=None):
+        captured["last_response"] = last_response
+        return "done", "structured evidence present", False, None, False
+
+    monkeypatch.setattr("tools.kanban_tools.judge_goal", mock_judge_goal)
+    monkeypatch.setattr("tools.kanban_tools._goal_judge_available", lambda: True)
+
+    handoff = {
+        "changed_files": [],
+        "verification": ["manual comparison"],
+        "blocked_reason": None,
+    }
+    out = kt._handle_complete({
+        "summary": "finished with structured evidence",
+        "metadata": handoff,
+    })
+    assert json.loads(out).get("ok") is True
+    assert "Actual kanban_complete tool call being validated before commit:" in captured["last_response"]
+    assert "Structured completion metadata:" in captured["last_response"]
+    assert '"changed_files": []' in captured["last_response"]
+    assert '"verification": ["manual comparison"]' in captured["last_response"]
+
+    conn2 = kb.connect()
+    try:
+        run = kb.latest_run(conn2, goal_task_id)
+        assert run.metadata == handoff
     finally:
         conn2.close()
 

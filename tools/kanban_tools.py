@@ -679,6 +679,10 @@ def _handle_complete(args: dict, **kw) -> str:
             metadata = json.loads(meta_json)
         except json.JSONDecodeError:
             pass
+        # Strict/provider-normalized tool schemas commonly turn an optional
+        # nullable string into "". An empty blocked_reason means no blocker.
+        if metadata.get("blocked_reason") == "":
+            metadata["blocked_reason"] = None
     created_cards = args.get("created_cards")
     artifacts = args.get("artifacts")
     if created_cards is not None:
@@ -752,10 +756,19 @@ def _handle_complete(args: dict, **kw) -> str:
             # Only enforce when a judge is actually reachable — see
             # _goal_judge_available for why an unavailable judge fails open.
             task = kb.get_task(conn, tid)
-            rejection = _goal_mode_handoff_rejection(
-                task,
-                (summary or result or "").strip(),
+            completion_evidence = (
+                "Actual kanban_complete tool call being validated before commit:\n"
+                f"summary: {(summary or result or '').strip()}"
             )
+            if metadata:
+                structured = json.dumps(
+                    metadata, sort_keys=True, ensure_ascii=False
+                )
+                completion_evidence = (
+                    f"{completion_evidence}\n\n"
+                    f"Structured completion metadata:\n{structured}"
+                ).strip()
+            rejection = _goal_mode_handoff_rejection(task, completion_evidence)
             if rejection is not None:
                 return tool_error(
                     f"Goal completion rejected by judge: {rejection}. "
@@ -1797,6 +1810,48 @@ KANBAN_COMPLETE_SCHEMA = {
             },
             "metadata": {
                 "type": "object",
+                "properties": {
+                    "changed_files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Files changed by this attempt; use [] when none.",
+                    },
+                    "verification": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Checks or review steps that verified the result.",
+                    },
+                    "dependencies": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Parent tasks, issues, or external dependencies.",
+                    },
+                    "blocked_reason": {
+                        "type": ["string", "null"],
+                        "description": "Blocking reason, or null when not blocked.",
+                    },
+                    "residual_risk": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Known untested or deliberately open risks.",
+                    },
+                    "tests_run": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Test commands or named checks run by the worker.",
+                    },
+                    "findings": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Structured findings for downstream readers.",
+                    },
+                    "decisions": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Decisions made during this attempt.",
+                    },
+                },
+                "additionalProperties": True,
                 "description": (
                     "Free-form dict of structured facts about this "
                     "attempt — {\"changed_files\": [...], \"tests_run\": 12, "
