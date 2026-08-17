@@ -82,6 +82,11 @@ class TestCommandRegistry:
 
 class TestResolveCommand:
 
+    def test_start_is_malta_help_alias_not_a_separate_command(self):
+        assert resolve_command("start").name == "help"
+        assert not any(cmd.name == "start" for cmd in COMMAND_REGISTRY)
+        assert "start" in resolve_command("help").aliases
+
 
     def test_topic_is_gateway_command(self):
         topic = resolve_command("topic")
